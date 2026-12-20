@@ -1,0 +1,20 @@
+[project]
+name = "toolkit"
+version = "0.1.0"
+description = "Cross-platform common developer toolkit"
+readme = "README.md"
+authors = [
+    { name = "xupeixuan", email = "pxxu.china@gmail.com" }
+]
+requires-python = ">=3.15"
+dependencies = [
+    "keyring>=25.0,<26.0",
+    "python-dotenv>=1.0,<2.0",
+]
+
+[project.scripts]
+envrun = "toolkit.envrun:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
