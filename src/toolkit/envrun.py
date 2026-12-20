@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import re
 import subprocess
@@ -14,7 +15,8 @@ from pathlib import Path
 import keyring
 from dotenv import dotenv_values
 
-SERVICE_PREFIX = "env-secrets:"
+SERVICE_PREFIX = "env-run"
+LEGACY_SERVICE_PREFIX = "env-secrets"
 KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -39,7 +41,91 @@ def _service_name(project: str) -> str:
     project = project.strip()
     if not project:
         raise EnvRunError("Project name must not be empty")
-    return f"{SERVICE_PREFIX}{project}"
+    return f"{SERVICE_PREFIX}:{project}"
+
+
+def _legacy_service_name(service: str) -> str | None:
+    service_prefix = f"{SERVICE_PREFIX}:"
+    if not service.startswith(service_prefix):
+        return None
+    return f"{LEGACY_SERVICE_PREFIX}:{service[len(service_prefix):]}"
+
+
+def _index_path() -> Path:
+    return Path.home() / ".envrun" / "index.json"
+
+
+def _load_index() -> dict[str, set[str]]:
+    path = _index_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise EnvRunError(f"Could not read the local key index at {path}: {exc}") from exc
+
+    if not isinstance(data, dict) or not isinstance(data.get("projects"), dict):
+        raise EnvRunError(f"Invalid local key index: {path}")
+
+    projects: dict[str, set[str]] = {}
+    for project, keys in data["projects"].items():
+        if (
+            not isinstance(project, str)
+            or not project.strip()
+            or not isinstance(keys, list)
+            or any(
+                not isinstance(key, str) or not KEY_PATTERN.fullmatch(key)
+                for key in keys
+            )
+        ):
+            raise EnvRunError(f"Invalid local key index: {path}")
+        projects[project] = set(keys)
+    return projects
+
+
+def _write_index(projects: dict[str, set[str]]) -> None:
+    path = _index_path()
+    data = {
+        "projects": {
+            project: sorted(keys)
+            for project, keys in sorted(projects.items())
+            if keys
+        }
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(data, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        raise EnvRunError(f"Could not write the local key index at {path}: {exc}") from exc
+
+
+def _record_keys(project: str, keys: set[str]) -> None:
+    projects = _load_index()
+    projects.setdefault(project, set()).update(keys)
+    _write_index(projects)
+
+
+def _forget_key(project: str, key: str) -> None:
+    projects = _load_index()
+    if project in projects:
+        projects[project].discard(key)
+        if not projects[project]:
+            del projects[project]
+    _write_index(projects)
+
+
+def _list_project_keys(
+    project: str,
+    env_path: Path,
+    *,
+    include_manifest: bool,
+) -> list[str]:
+    indexed_keys = _load_index().get(project, set())
+    manifest_keys = set(_parse_env_file(env_path)) if include_manifest else set()
+    return sorted(indexed_keys | manifest_keys)
 
 
 def _validate_key(key: str) -> str:
@@ -53,9 +139,62 @@ def _validate_key(key: str) -> str:
 
 def _read_credential(service: str, key: str) -> str | None:
     try:
-        return keyring.get_password(service, key)
+        credential = keyring.get_password(service, key)
+        if credential is not None:
+            return credential
+
+        legacy_service = _legacy_service_name(service)
+        if legacy_service is None:
+            return None
+        credential = keyring.get_password(legacy_service, key)
+        if credential is None:
+            return None
+        try:
+            keyring.set_password(service, key, credential)
+        except keyring.errors.KeyringError as exc:
+            raise EnvRunError(
+                f"Could not migrate credential {key!r} to the new service name: {exc}"
+            ) from exc
+        _remove_legacy_credential(service, key)
+        return credential
     except keyring.errors.KeyringError as exc:
         raise EnvRunError(f"Could not read the system credential store: {exc}") from exc
+
+
+def _remove_legacy_credential(service: str, key: str) -> None:
+    legacy_service = _legacy_service_name(service)
+    if legacy_service is None:
+        return
+    try:
+        keyring.delete_password(legacy_service, key)
+    except keyring.errors.PasswordDeleteError:
+        pass
+    except keyring.errors.KeyringError as exc:
+        raise EnvRunError(
+            f"Could not remove legacy credential {key!r} from the system credential store: {exc}"
+        ) from exc
+
+
+def _delete_credential(service: str, key: str) -> None:
+    services = [service]
+    legacy_service = _legacy_service_name(service)
+    if legacy_service is not None:
+        services.append(legacy_service)
+
+    deleted = False
+    for service_name in services:
+        try:
+            keyring.delete_password(service_name, key)
+            deleted = True
+        except keyring.errors.PasswordDeleteError:
+            continue
+        except keyring.errors.KeyringError as exc:
+            raise EnvRunError(
+                "Could not delete the credential from the system credential store: "
+                f"{exc}"
+            ) from exc
+    if not deleted:
+        raise EnvRunError(f"Credential not found: {key}")
 
 
 def _resolve_environment(
@@ -93,7 +232,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-p",
         "--project",
-        default=Path.cwd().name,
+        default=None,
         help="credential project name (default: current directory name)",
     )
     parser.add_argument(
@@ -102,6 +241,21 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path(".env"),
         help="dotenv file (default: .env in the current directory)",
+    )
+    listing = parser.add_mutually_exclusive_group()
+    listing.add_argument(
+        "-l",
+        "--list",
+        "--list-keys",
+        dest="list_keys",
+        action="store_true",
+        help="list key names for the current project",
+    )
+    listing.add_argument(
+        "-s",
+        "--status",
+        action="store_true",
+        help="list indexed projects and their key names",
     )
     subparsers = parser.add_subparsers(dest="subcommand")
 
@@ -144,12 +298,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _run_command(
     command: list[str],
+    project: str,
     service: str,
     env_path: Path,
 ) -> int:
     if not command:
         raise EnvRunError("A command must follow '--'")
     env_values = _parse_env_file(env_path)
+    indexed_keys = _load_index().get(project, set())
+    env_values = {key: None for key in indexed_keys} | env_values
     resolved = _resolve_environment(service, env_values)
     child_env = os.environ.copy()
     child_env.update(resolved)
@@ -171,12 +328,49 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = _build_parser()
     args = parser.parse_args(cli_arguments)
-    service = _service_name(args.project)
+    project = (args.project or Path.cwd().name).strip()
+    service = _service_name(project)
     env_path = args.env_file.expanduser()
 
     try:
         if child_command or command_index >= 0:
-            return _run_command(child_command, service, env_path)
+            return _run_command(child_command, project, service, env_path)
+
+        if args.list_keys:
+            keys = _list_project_keys(
+                project,
+                env_path,
+                include_manifest=args.project is None,
+            )
+            if keys:
+                print("\n".join(keys))
+            else:
+                print(f"No keys found for project '{project}'.")
+            return 0
+
+        if args.status:
+            projects = _load_index()
+            if args.project is not None:
+                keys = projects.get(project, set())
+                if keys:
+                    print(f"{project}:")
+                    for key in sorted(keys):
+                        print(f"  {key}")
+                else:
+                    print(f"No keys found for project '{project}'.")
+                return 0
+
+            manifest_keys = set(_parse_env_file(env_path))
+            if manifest_keys:
+                projects.setdefault(project, set()).update(manifest_keys)
+            if not projects:
+                print("No projects found.")
+                return 0
+            for project_name, keys in sorted(projects.items()):
+                print(f"{project_name}:")
+                for key in sorted(keys):
+                    print(f"  {key}")
+            return 0
 
         if args.subcommand == "set":
             key = _validate_key(args.key)
@@ -191,6 +385,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise EnvRunError(
                     f"Could not store the credential in the system credential store: {exc}"
                 ) from exc
+            _remove_legacy_credential(service, key)
+            _record_keys(project, {key})
             print(f"[keyring] stored {key}", file=sys.stderr)
             return 0
 
@@ -199,19 +395,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             value = _read_credential(service, key)
             if value is None:
                 raise EnvRunError(f"Credential not found: {key}")
+            _record_keys(project, {key})
             print(value)
             return 0
 
         if args.subcommand == "del":
             key = _validate_key(args.key)
-            try:
-                keyring.delete_password(service, key)
-            except keyring.errors.PasswordDeleteError as exc:
-                raise EnvRunError(f"Credential not found: {key}") from exc
-            except keyring.errors.KeyringError as exc:
-                raise EnvRunError(
-                    f"Could not delete the credential from the system credential store: {exc}"
-                ) from exc
+            _delete_credential(service, key)
+            _forget_key(project, key)
             print(f"[keyring] deleted {key}", file=sys.stderr)
             return 0
 
@@ -225,6 +416,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if value is None or value == "":
                         continue
                     keyring.set_password(service, key, value)
+                    _remove_legacy_credential(service, key)
+                    _record_keys(project, {key})
                     imported += 1
             except keyring.errors.KeyringError as exc:
                 raise EnvRunError(
